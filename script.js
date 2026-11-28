@@ -9505,8 +9505,9 @@ async function createAndLoadNewFabric(name, bgColor, importState = null) {
     currentFabricHandle = await targetWorkspaceHandle.getDirectoryHandle(name, { create: true });
     currentSourcesHandle = await currentFabricHandle.getDirectoryHandle('sources', { create: true });
     currentFabricName = name;
-    
+
     prepareFabricState(importState, bgColor);
+    state.canvasId = newCanvasId(); // a new canvas, imported or not, is never another canvas (t-16de6e9ef7)
     stateFabricHandle = currentFabricHandle;
 
     // Save to fabric.json
@@ -9519,13 +9520,23 @@ async function createAndLoadNewFabric(name, bgColor, importState = null) {
     showAgentView();
 }
 
+// A canvas's lasting identity, kept in its fabric.json and carried through renames: agents name
+// a file on any canvas as canvasId/fileId, unique across canvases (t-16de6e9ef7).
+const CANVAS_ID = /^cv-[0-9a-f]{12}$/;
+function newCanvasId() {
+    const b = new Uint8Array(6);
+    crypto.getRandomValues(b);
+    return 'cv-' + Array.from(b, x => x.toString(16).padStart(2, '0')).join('');
+}
+
 function prepareFabricState(loadedState = null, bgColor = '#1a1a1a') {
     const s = loadedState || {};
     const d = s.data ? s.data : s;
-    
+
     filesLayer.innerHTML = ''; // clear DOM
-    
+
     state = {
+        canvasId: CANVAS_ID.test(d.canvasId || '') ? d.canvasId : newCanvasId(),
         drawings: d.drawings || [],
         areas: d.areas || [],
         files: d.files || [],
@@ -9676,6 +9687,9 @@ async function openFabric(dirHandle, name) {
         
         prepareFabricState(loadedState);
         stateFabricHandle = dirHandle;
+        // A canvas opened for the first time since canvas ids came is given its id on disk at once,
+        // not at its next edit; NoteX gives an agent canvas its own (t-16de6e9ef7).
+        if (actualData && actualData.canvasId !== state.canvasId) saveCurrentFabric();
 
         homeScreen.classList.add('hidden');
         render();
