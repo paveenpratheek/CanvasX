@@ -9694,6 +9694,7 @@ async function openFabric(dirHandle, name) {
         homeScreen.classList.add('hidden');
         render();
         await showAgentView();
+        await startSharedHook(dirHandle, name);
     } catch (err) {
         console.error('Failed to open fabric:', err);
         alert('Failed to open this Fabric: ' + (err.stack || err.message || err));
@@ -9747,6 +9748,25 @@ async function writeFabric(handle, fabricState) {
     if (handle === lastSavedHandle && json === lastSavedJson) return;
     // The thumbnail is taken from the screen, so only while this canvas is still the one shown.
     const thumbCanvas = (fabricState === state && handle === currentFabricHandle) ? drawFabricThumbnail(handle) : null;
+    // A canvas with a shared document in NoteX: the save goes to NoteX, which merges it against the
+    // version it was made on and writes fabric.json; without NoteX it is saved here, as before (t-2ca8b14fcf).
+    const hook = sharedHook && sharedHook.handle === handle ? sharedHook : null;
+    if (hook) {
+        savesWriting++;
+        try {
+            const r = await notexCall('POST', `/api/link/shared/${encodeURIComponent(hook.name)}/push`, { base: hook.base, state: JSON.parse(json) });
+            hook.base = r.base;
+            if (r.merged) hook.redraw = true; // others' changes are in the canvas now: drawn when the user is idle
+            lastSavedHandle = handle;
+            lastSavedJson = json;
+            if (thumbCanvas) await writeFabricThumbnail(handle, thumbCanvas);
+            return;
+        } catch (err) {
+            console.warn('NoteX did not take the save; saving it here:', err.message || err);
+        } finally {
+            savesWriting--;
+        }
+    }
     savesWriting++;
     try {
         const fileHandle = await handle.getFileHandle('fabric.json', { create: true });
@@ -9856,6 +9876,60 @@ btnHome.addEventListener('click', async () => {
 let agentCanvas = false;
 let agentWatch = null;
 let agentSeenModified = 0;
+
+// CanvasX's hook on a canvas with a shared document in NoteX (t-2ca8b14fcf): it learns the version it
+// loaded, its saves go to NoteX (writeFabric), and every few seconds it asks whether the canvas moved
+// on - NoteX or an agent wrote it - and draws it again, the view kept, once the user is idle.
+let sharedHook = null; // { handle, name, base, redraw, timer, busy }
+let pointerHeld = false;
+window.addEventListener('pointerdown', () => { pointerHeld = true; }, true);
+for (const type of ['pointerup', 'pointercancel']) window.addEventListener(type, () => { pointerHeld = false; }, true);
+
+function stopSharedHook() {
+    if (sharedHook && sharedHook.timer) clearInterval(sharedHook.timer);
+    sharedHook = null;
+}
+
+async function startSharedHook(handle, name) {
+    stopSharedHook();
+    if (agentCanvas) return; // an agent canvas is NoteX's to write; CanvasX only shows it
+    let r;
+    try { r = await notexCall('GET', `/api/link/shared/${encodeURIComponent(name)}`); } catch { return; } // no NoteX: saved here
+    if (!r || !r.on || currentFabricHandle !== handle) return;
+    const hook = { handle, name, base: r.base, redraw: false, timer: null, busy: false };
+    hook.timer = setInterval(() => sharedTick(hook), 2500);
+    sharedHook = hook;
+}
+
+// Nothing waiting to be saved, no pointer held, no text being typed: the canvas may be drawn again.
+function sharedIdle() {
+    if (pendingSave || savesWriting > 0 || pointerHeld || state.isPanning) return false;
+    const a = document.activeElement;
+    return !(a && (a.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)));
+}
+
+async function sharedTick(hook) {
+    if (sharedHook !== hook || currentFabricHandle !== hook.handle) {
+        clearInterval(hook.timer);
+        if (sharedHook === hook) sharedHook = null;
+        return;
+    }
+    if (hook.busy) return;
+    hook.busy = true;
+    try {
+        let r;
+        try { r = await notexCall('GET', `/api/link/shared/${encodeURIComponent(hook.name)}`); } catch { return; } // NoteX away for now
+        if (!r.on) { stopSharedHook(); return; }
+        if (r.base > hook.base) hook.redraw = true;
+        if (!hook.redraw || !sharedIdle()) return;
+        const camera = { ...state.camera };
+        await openFabric(hook.handle, hook.name); // starts a fresh hook at the new version
+        state.camera = camera;
+        render();
+    } finally {
+        hook.busy = false;
+    }
+}
 
 async function isAgentCanvas(dirHandle) {
     try { await dirHandle.getFileHandle('agent.json'); return true; } catch { return false; }

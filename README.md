@@ -101,6 +101,8 @@ The on-disk format (`fabric.json`, `.fabric_lock`) is unchanged, so NoteX and ex
 
 Because it is plain JSON in plain folders, other programs can read it. **NoteX** reads it to build AI-searchable documents, and writes agents' scripts into it only when the lock has gone stale.
 
+A canvas with a **shared document** in NoteX works with CanvasX live (t-2ca8b14fcf): CanvasX asks NoteX, through the `.notex/link.json` link, for the version it opened; each save goes to NoteX with that version instead of to `fabric.json`, and NoteX merges it against that version and writes the file, so nothing an agent wrote meanwhile is taken back. Every few seconds CanvasX asks whether the canvas moved on, and draws it again, the view kept, once nothing waits to be saved and no pointer or text field is busy. Agents' writes then reach the open canvas within seconds. Without NoteX, CanvasX saves `fabric.json` itself as before.
+
 ---
 
 ## Tech stack
