@@ -18,3 +18,7 @@ along with this program, in the file LICENSE. If not, see
 Additional term, under section 7(e) of the license: this license grants
 no right to use the name CanvasX, or any confusingly similar name, for a
 modified version or for any other product or service.
+
+Third-party code in vendor/, each under the MIT License, its text beside it:
+- Yjs 13.6.33 (vendor/yjs.mjs, imports pointed at ./lib0/), Copyright (c) 2023 Kevin Jahns and RWTH Aachen University, Chair of Computer Science 5; vendor/LICENSE-yjs
+- lib0 0.2.120 (vendor/lib0/), Copyright (c) 2019 Kevin Jahns; vendor/lib0/LICENSE

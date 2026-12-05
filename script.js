@@ -952,7 +952,18 @@ function openTextEditor(e, existingDrawing = null, definedWidth = null) {
             input.style.width = (Math.max(200, input.scrollWidth + 20)) + 'px';
         }
     };
-    input.addEventListener('input', autoSize);
+    input.addEventListener('input', () => {
+        autoSize();
+        if (existingDrawing) {
+            const tmp = input.cloneNode(true);
+            scaleInlineFontSizes(tmp, 1 / state.camera.zoom);
+            const html = tmp.innerHTML;
+            if (html && html.trim() && html !== '<br>') {
+                existingDrawing.text = html;
+                sharedDirectWords('drawings', existingDrawing.id, 'text', html);
+            }
+        }
+    });
     setTimeout(autoSize, 0);
 
     const finalizeText = () => {
@@ -964,6 +975,7 @@ function openTextEditor(e, existingDrawing = null, definedWidth = null) {
         if (text && text.trim() && text !== '<br>') {
             if (existingDrawing) {
                 existingDrawing.text = text;
+                sharedDirectWords('drawings', existingDrawing.id, 'text', text);
             } else {
                     const ytRegex = /(?:youtube\.com\/(?:[^\/]+\/.+\/|(?:v|e(?:mbed)?)\/|.*[?&]v=)|youtu\.be\/)([^"&?\/\s]{11})/i;
                     const ytMatch = text.trim().match(ytRegex);
@@ -3025,23 +3037,30 @@ function handleWorkspacePointerUp(e) {
             scheduleRender();
             saveCurrentFabric();
         } else if (state.draggingText) {
+            const movedText = state.draggingText;
             state.draggingText = null;
             workspace.style.cursor = 'grab';
             workspace.releasePointerCapture(e.pointerId);
+            sharedDirectPatch('drawings', [{ id: movedText.id, fields: { x: movedText.x, y: movedText.y } }]);
             saveCurrentFabric();
         } else if (state.draggingTotem) {
+            const movedTotem = state.draggingTotem;
             state.draggingTotem = null;
             workspace.style.cursor = 'grab';
             workspace.releasePointerCapture(e.pointerId);
             recalculateItemLinks(); // areas/files may now be spatially over/off the moved totem's old or new position
+            sharedDirectPatch('totems', [{ id: movedTotem.id, fields: { x: movedTotem.x, y: movedTotem.y } }]);
             saveCurrentFabric();
         } else if (state.draggingArea) {
+            const movedAreas = (state.dragSetAreas && state.dragSetAreas.length) ? state.dragSetAreas : [state.draggingArea];
+            const movedDrawings = state.dragSetDrawings || [];
             state.draggingArea = null;
             state.dragSetAreas = []; // Clear current nested linking memory
             state.dragSetDrawings = []; // Clear current annotation linking memory
             workspace.style.cursor = 'grab';
             workspace.releasePointerCapture(e.pointerId);
             recalculateItemLinks(); // Re-bind files that might have been scooped up or left behind
+            sharedDirectMoveAreas(movedAreas, movedDrawings);
             saveCurrentFabric();
         } else if (smoothPen.isDrawing) {
             const pathPoints = smoothPen.end();
@@ -5479,6 +5498,7 @@ function showTotemContextMenu(screenX, screenY, totem) {
         const newName = prompt("Rename Totem:", totem.name);
         if (newName && newName.trim() !== '') {
             totem.name = newName.trim();
+            sharedDirectPatch('totems', [{ id: totem.id, fields: { name: totem.name } }]);
             saveCurrentFabric();
             scheduleRender();
         }
@@ -5664,6 +5684,8 @@ function showCalendarContextMenu(screenX, screenY, calendar) {
 
 
 function deleteArea(area) {
+    const droppedLinkIds = state.links.filter(l => l.fromAreaId === area.id || l.toAreaId === area.id).map(l => l.id);
+    const unassignedFiles = [];
     state.areas = state.areas.filter(a => a.id !== area.id);
     
     // Unassign files from this area
@@ -5671,6 +5693,7 @@ function deleteArea(area) {
         if (file.areaId === area.id) {
             file.areaId = null;
             file.areaName = 'Unassigned';
+            unassignedFiles.push({ id: file.id, fields: { areaId: null, areaName: 'Unassigned' } });
             const el = document.getElementById(`file-${file.id}`);
             if (el) {
                 const badge = el.querySelector('.file-area');
@@ -5683,6 +5706,9 @@ function deleteArea(area) {
     }
     // Remove any links connected to this area
     state.links = state.links.filter(l => l.fromAreaId !== area.id && l.toAreaId !== area.id);
+    sharedDirectDelete('areas', [area.id]);
+    sharedDirectDelete('links', droppedLinkIds);
+    sharedDirectPatch('files', unassignedFiles);
     saveCurrentFabric();
     scheduleRender();
     uploadProgress.finish();
@@ -5739,11 +5765,13 @@ function startAreaRename(area) {
         input.remove();
         
         area.name = newName;
+        const renamedFiles = [];
         
         // Update local file badges
         for (let file of state.files) {
             if (file.areaId === area.id) {
                 file.areaName = newName;
+                renamedFiles.push({ id: file.id, fields: { areaName: newName } });
                 const el = document.getElementById(`file-${file.id}`);
                 if (el) {
                     const badge = el.querySelector('.file-area');
@@ -5751,6 +5779,8 @@ function startAreaRename(area) {
                 }
             }
         }
+        sharedDirectPatch('areas', [{ id: area.id, fields: { name: newName } }]);
+        sharedDirectPatch('files', renamedFiles);
         
         // Update global shelf files if it's a shelf
         if (area.isBook && oldName !== newName) {
@@ -9512,12 +9542,14 @@ async function createAndLoadNewFabric(name, bgColor, importState = null) {
 
     // Save to fabric.json
     await saveCurrentFabric();
+    await flushFabricSave();
     
     // Hide home screen, load canvas
     homeScreen.classList.add('hidden');
 
     render();
-    showAgentView();
+    await showAgentView();
+    await startSharedHook(currentFabricHandle, name);
 }
 
 // A canvas's lasting identity, kept in its fabric.json and carried through renames: agents name
@@ -9733,36 +9765,43 @@ function flushFabricSave() {
     const job = pendingSave;
     pendingSave = null;
     if (job) saveChain = saveChain.then(() => writeFabric(job.handle, job.state));
+    else if (sharedHook && sharedHook.handle === currentFabricHandle && sharedHook.dirty) {
+        const h = sharedHook;
+        saveChain = saveChain.then(() => syncSharedDoc(h));
+    }
     return saveChain;
 }
 
 // True when something is being written, or waiting to be written that differs from disk.
 function hasUnsavedFabric() {
     if (savesWriting > 0) return true;
+    if (sharedHook && sharedHook.handle === currentFabricHandle && (sharedHook.dirty || sharedHook.syncing)) return true;
     if (!pendingSave) return false;
     return pendingSave.handle !== lastSavedHandle || JSON.stringify(pendingSave.state, null, 2) !== lastSavedJson;
 }
 
 async function writeFabric(handle, fabricState) {
     const json = JSON.stringify(fabricState, null, 2);
-    if (handle === lastSavedHandle && json === lastSavedJson) return;
+    const hook = sharedHook && sharedHook.handle === handle ? sharedHook : null;
+    if (handle === lastSavedHandle && json === lastSavedJson && !(hook && hook.dirty)) return;
     // The thumbnail is taken from the screen, so only while this canvas is still the one shown.
     const thumbCanvas = (fabricState === state && handle === currentFabricHandle) ? drawFabricThumbnail(handle) : null;
-    // A canvas with a shared document in NoteX: the save goes to NoteX, which merges it against the
-    // version it was made on and writes fabric.json; without NoteX it is saved here, as before (t-2ca8b14fcf).
-    const hook = sharedHook && sharedHook.handle === handle ? sharedHook : null;
-    if (hook) {
+    // Direct Yjs sync (Step 6, t-9f545544fa): apply any local changes into CanvasX's Y.Doc and send only
+    // binary Yjs operations to NoteX; fall back to saving fabric.json here if NoteX is unreachable.
+    // A stale hook (an earlier save went to the file) keeps saving to the file until it starts afresh.
+    if (hook && !hook.stale) {
         savesWriting++;
         try {
-            const r = await notexCall('POST', `/api/link/shared/${encodeURIComponent(hook.name)}/push`, { base: hook.base, state: JSON.parse(json) });
-            hook.base = r.base;
-            if (r.merged) hook.redraw = true; // others' changes are in the canvas now: drawn when the user is idle
+            await syncSharedDoc(hook, { commitState: fabricState });
             lastSavedHandle = handle;
             lastSavedJson = json;
             if (thumbCanvas) await writeFabricThumbnail(handle, thumbCanvas);
             return;
         } catch (err) {
-            console.warn('NoteX did not take the save; saving it here:', err.message || err);
+            console.warn('NoteX did not take the Yjs sync; saving it here:', err.message || err);
+            // NoteX records the file as operations of its own, so the unsent ones are dropped: sent
+            // as well they would put the same words in twice (t-1685034af7).
+            if (sharedHook === hook) { hook.stale = true; hook.dirty = false; }
         } finally {
             savesWriting--;
         }
@@ -9860,6 +9899,10 @@ applyTheme(currentTheme());
 
 btnHome.addEventListener('click', async () => {
     await flushFabricSave(); // write the last edits before the canvas is let go
+    // The camera and tools go with the last sync, so the canvas reopens where it was left (t-703201188c).
+    const leaving = activeSharedHook();
+    if (leaving) await syncSharedDoc(leaving, { withLocal: true }).catch(() => {});
+    stopSharedHook();
     currentFabricHandle = null;
     currentSourcesHandle = null;
     currentFabricName = null;
@@ -9877,59 +9920,321 @@ let agentCanvas = false;
 let agentWatch = null;
 let agentSeenModified = 0;
 
-// CanvasX's hook on a canvas with a shared document in NoteX (t-2ca8b14fcf): it learns the version it
-// loaded, its saves go to NoteX (writeFabric), and every few seconds it asks whether the canvas moved
-// on - NoteX or an agent wrote it - and draws it again, the view kept, once the user is idle.
-let sharedHook = null; // { handle, name, base, redraw, timer, busy }
-let pointerHeld = false;
-window.addEventListener('pointerdown', () => { pointerHeld = true; }, true);
-for (const type of ['pointerup', 'pointercancel']) window.addEventListener(type, () => { pointerHeld = false; }, true);
+// CanvasX direct Yjs CRDT sync on a canvas with a shared document in NoteX (Step 6):
+// CanvasX holds its own live Y.Doc (loaded from ./shared.js + ./vendor/yjs.mjs), applies direct
+// operations for typing, moving, renaming, and deleting, swaps only binary Yjs updates over /sync,
+// and applies remote updates live in memory while preserving active typing cursors and drags.
+let sharedHook = null; // { handle, name, mod, Y, doc, base, serverSv, stale, dirty, timer, syncTimer, syncing, restarting, syncChain }
+let sharedModPromise = null;
 
-function stopSharedHook() {
-    if (sharedHook && sharedHook.timer) clearInterval(sharedHook.timer);
+function loadSharedModule() {
+    if (!sharedModPromise) sharedModPromise = import('./shared.js').catch(() => null);
+    return sharedModPromise;
+}
+
+function stopSharedHook(onlyHook = null) {
+    if (onlyHook && sharedHook !== onlyHook) return;
+    if (sharedHook) {
+        if (sharedHook.timer) clearInterval(sharedHook.timer);
+        if (sharedHook.syncTimer) clearTimeout(sharedHook.syncTimer);
+        if (sharedHook.doc) try { sharedHook.doc.destroy(); } catch {}
+    }
     sharedHook = null;
+}
+
+function scheduleSharedSync(delayMs = 150) {
+    const hook = sharedHook;
+    if (!hook || currentFabricHandle !== hook.handle) return;
+    if (hook.syncTimer) clearTimeout(hook.syncTimer);
+    hook.syncTimer = setTimeout(() => {
+        hook.syncTimer = null;
+        if (sharedHook === hook) syncSharedDoc(hook).catch(() => {});
+    }, delayMs);
+}
+
+function activeSharedHook() {
+    // A stale hook's document is set aside until it starts afresh (t-1685034af7): its changes go to the file.
+    return (sharedHook && sharedHook.handle === currentFabricHandle && !sharedHook.stale) ? sharedHook : null;
+}
+
+function sharedDirectWords(collection, id, field, value) {
+    const hook = activeSharedHook();
+    if (!hook) return false;
+    const ok = hook.mod.writeWords(hook.Y, hook.doc, collection, id, field, value, 'local');
+    if (ok) scheduleSharedSync(150);
+    return ok;
+}
+
+function sharedDirectPatch(collection, updates) {
+    const hook = activeSharedHook();
+    if (!hook || !updates || !updates.length) return 0;
+    const n = hook.mod.patchItems(hook.Y, hook.doc, collection, updates, 'local');
+    if (n) scheduleSharedSync(150);
+    return n;
+}
+
+function sharedDirectDelete(collection, ids) {
+    const hook = activeSharedHook();
+    if (!hook || !ids || !ids.length) return 0;
+    const n = hook.mod.removeItems(hook.doc, collection, ids, 'local');
+    if (n) scheduleSharedSync(150);
+    return n;
+}
+
+function sharedDirectMoveAreas(areas, drawings) {
+    const hook = activeSharedHook();
+    if (!hook) return;
+    const areaUpdates = areas.map(a => ({ id: a.id, fields: { ...(a.polygons ? { polygons: a.polygons } : {}), ...(a.points ? { points: a.points } : {}) } }));
+    const areaIds = new Set(areas.map(a => a.id));
+    const fileUpdates = state.files
+        .filter(f => !f.isLocked && areaIds.has(f.areaId))
+        .map(f => ({ id: f.id, fields: { x: f.x, y: f.y, areaId: f.areaId, areaName: f.areaName } }));
+    const drawingUpdates = (drawings || []).map(d => ({
+        id: d.id,
+        fields: {
+            ...(d.x !== undefined ? { x: d.x, y: d.y } : {}),
+            ...(d.start ? { start: d.start, end: d.end } : {}),
+            ...(d.points ? { points: d.points } : {}),
+        },
+    }));
+    hook.mod.patchItems(hook.Y, hook.doc, 'areas', areaUpdates, 'local');
+    hook.mod.patchItems(hook.Y, hook.doc, 'files', fileUpdates, 'local');
+    hook.mod.patchItems(hook.Y, hook.doc, 'drawings', drawingUpdates, 'local');
+    scheduleSharedSync(150);
+}
+
+const stripFileMedia = (f) => {
+    const { imageDataUrl, pdfBlobUrl, ...rest } = f;
+    return rest;
+};
+
+// Others' files written into the file objects already on the canvas (t-838c94f45c); a picture
+// already read stays, unless the file now names another one.
+function syncRemoteFiles(remoteFiles) {
+    const prevById = new Map((state.files || []).map(f => [String(f.id), f]));
+    const nextIds = new Set(remoteFiles.map(f => String(f.id)));
+    for (const prev of state.files || []) {
+        if (!nextIds.has(String(prev.id))) {
+            const el = document.getElementById(`file-${prev.id}`);
+            if (el) el.remove();
+        }
+    }
+    state.files = remoteFiles.map(rf => {
+        const prev = prevById.get(String(rf.id));
+        if (!prev) {
+            if (rf.isImage && !rf.isYoutube && !rf.imageDataUrl && rf.name) picturesWaiting.add(rf);
+            renderFileItem(rf);
+            return rf;
+        }
+        if (prev.imageDataUrl && (!rf.imageDataUrl || prev.name === rf.name)) rf.imageDataUrl = prev.imageDataUrl;
+        if (prev.pdfBlobUrl && prev.name === rf.name) rf.pdfBlobUrl = prev.pdfBlobUrl;
+        const changed = JSON.stringify(stripFileMedia(prev)) !== JSON.stringify(stripFileMedia(rf))
+            || prev.imageDataUrl !== rf.imageDataUrl || prev.pdfBlobUrl !== rf.pdfBlobUrl;
+        if (changed) {
+            for (const k of Object.keys(prev)) if (!(k in rf)) delete prev[k];
+            Object.assign(prev, rf);
+        }
+        if (changed || !document.getElementById(`file-${prev.id}`)) renderFileItem(prev);
+        return prev;
+    });
+}
+
+// Where the focused note editor's selection is, as Yjs relative positions, so it stays put
+// when others' words come in before it.
+function captureNoteCursor(hook) {
+    const active = document.activeElement;
+    const editor = active && active.classList && active.classList.contains('note-editor') ? active : null;
+    const container = editor ? editor.closest('.sticky-note-container') : null;
+    const noteId = container ? container.id.replace(/^note-/, '') : null;
+    if (!noteId) return null;
+    const ytext = hook.doc.getMap('items').get(noteId)?.get('textContent');
+    const at = { editor, container, noteId, start: editor.selectionStart || 0, end: editor.selectionEnd || 0, relStart: null, relEnd: null };
+    if (ytext && typeof ytext.length === 'number') {
+        at.relStart = hook.Y.createRelativePositionFromTypeIndex(ytext, Math.min(at.start, ytext.length));
+        at.relEnd = hook.Y.createRelativePositionFromTypeIndex(ytext, Math.min(at.end, ytext.length));
+    }
+    return at;
+}
+
+function applyRemoteUpdate(hook, updateB64) {
+    if (!updateB64 || sharedHook !== hook || currentFabricHandle !== hook.handle) return;
+    const cursor = captureNoteCursor(hook);
+    hook.Y.applyUpdate(hook.doc, hook.mod.fromB64(updateB64), 'remote');
+    drawSharedDoc(hook, cursor);
+}
+
+// The canvas brought to what the hook's document holds, written into the objects CanvasX already
+// has (t-838c94f45c); what is being dragged or typed in an inline text stays as it is.
+function drawSharedDoc(hook, cursor = null) {
+    const { Y, doc, mod } = hook;
+    const remote = mod.canvasStateFromDoc(doc);
+
+    const draggedAreaIds = new Set([
+        ...(state.draggingArea ? [state.draggingArea.id] : []),
+        ...((state.dragSetAreas || []).map(a => a.id)),
+    ].map(String));
+    state.areas = mod.reconcileItems(state.areas, remote.areas || [], draggedAreaIds);
+
+    const keepDrawings = new Set();
+    if (state.draggingText) keepDrawings.add(String(state.draggingText.id));
+    if (state.selectedText && document.querySelector('.inline-text-input')) keepDrawings.add(String(state.selectedText.id));
+    state.drawings = mod.reconcileItems(state.drawings, remote.drawings || [], keepDrawings);
+
+    const keepTotems = new Set(state.draggingTotem ? [String(state.draggingTotem.id)] : []);
+    state.totems = mod.reconcileItems(state.totems, remote.totems || [], keepTotems);
+
+    state.links = mod.reconcileItems(state.links, remote.links || []);
+    state.tables = mod.reconcileItems(state.tables, remote.tables || []);
+    if (remote.sidebarWidgets !== undefined) state.sidebarWidgets = remote.sidebarWidgets;
+    if (remote.calendarSync !== undefined) state.calendarSync = remote.calendarSync;
+    if (remote.fabricColor) state.fabricColor = remote.fabricColor;
+    if (remote.areaColor) state.areaColor = remote.areaColor;
+    if (remote.canvasId) state.canvasId = remote.canvasId;
+
+    syncRemoteFiles(remote.files || []);
+    document.body.style.backgroundColor = shownFabricColor();
+    indicatorFabric.style.background = shownFabricColor();
+
+    if (cursor) {
+        const note = state.areas.find(a => String(a.id) === cursor.noteId);
+        const val = note ? (note.textContent || '') : null;
+        if (val !== null && cursor.editor.value !== val) {
+            cursor.editor.value = val;
+            const absS = cursor.relStart && Y.createAbsolutePositionFromRelativePosition(cursor.relStart, doc);
+            const absE = cursor.relEnd && Y.createAbsolutePositionFromRelativePosition(cursor.relEnd, doc);
+            cursor.editor.selectionStart = Math.min(absS ? absS.index : cursor.start, val.length);
+            cursor.editor.selectionEnd = Math.min(absE ? absE.index : cursor.end, val.length);
+            if (cursor.container && cursor.container.updateDisplay) cursor.container.updateDisplay();
+        }
+    }
+
+    if (!hook.dirty && !pendingSave) {
+        lastSavedHandle = hook.handle;
+        lastSavedJson = JSON.stringify(state, null, 2);
+    }
+    scheduleRender();
+}
+
+// withLocal: the viewer's own settings (camera, mode, tools) go too; otherwise they ride along
+// only with other changes, so a pan alone is not an operation (t-703201188c).
+function syncSharedDoc(hook, { commitState = null, withLocal = false } = {}) {
+    const run = async () => {
+        if (sharedHook !== hook || currentFabricHandle !== hook.handle || hook.stale) return null;
+        hook.syncing = true;
+        let needSend = false;
+        try {
+            if (commitState) hook.mod.applyCanvasState(hook.Y, hook.doc, commitState, 'local', { skipMeta: hook.mod.LOCAL_META });
+            if (hook.dirty || withLocal) hook.mod.applyLocalMeta(hook.doc, commitState || state, 'local');
+            needSend = hook.dirty;
+            hook.dirty = false;
+            const localSv = hook.mod.toB64(hook.Y.encodeStateVector(hook.doc));
+            const delta = needSend
+                ? hook.mod.toB64(hook.Y.encodeStateAsUpdate(hook.doc, hook.serverSv ? hook.mod.fromB64(hook.serverSv) : undefined))
+                : null;
+            const r = await notexCall('POST', `/api/link/shared/${encodeURIComponent(hook.name)}/sync`, {
+                base: hook.base,
+                sv: localSv,
+                update: delta,
+            });
+            if (!r.on) { stopSharedHook(hook); return r; }
+            hook.base = r.base;
+            hook.serverSv = r.sv;
+            if (r.update) applyRemoteUpdate(hook, r.update);
+            if (hook.dirty && sharedHook === hook) scheduleSharedSync(50);
+            return r;
+        } catch (err) {
+            if (err && /no shared document/i.test(err.message || '')) stopSharedHook(hook);
+            // Sent again later as the same operations, which Yjs takes only once - unless the save
+            // goes to the file meanwhile, which drops them (writeFabric, t-1685034af7).
+            else if (needSend) hook.dirty = true;
+            throw err;
+        } finally {
+            hook.syncing = false;
+        }
+    };
+    hook.syncChain = (hook.syncChain || Promise.resolve()).then(run, run);
+    return hook.syncChain;
+}
+
+function attachSharedDoc(hook, doc) {
+    hook.doc = doc;
+    doc.on('update', (_u, origin) => {
+        if (origin !== 'remote' && hook.doc === doc) hook.dirty = true;
+    });
 }
 
 async function startSharedHook(handle, name) {
     stopSharedHook();
     if (agentCanvas) return; // an agent canvas is NoteX's to write; CanvasX only shows it
-    let r;
-    try { r = await notexCall('GET', `/api/link/shared/${encodeURIComponent(name)}`); } catch { return; } // no NoteX: saved here
+    const mod = await loadSharedModule();
+    if (!mod) return;
+    let Y, r;
+    try {
+        [Y, r] = await Promise.all([mod.loadYjs(), notexCall('POST', `/api/link/shared/${encodeURIComponent(name)}/sync`, {})]);
+    } catch { return; } // no NoteX or offline: saved locally as before
     if (!r || !r.on || currentFabricHandle !== handle) return;
-    const hook = { handle, name, base: r.base, redraw: false, timer: null, busy: false };
-    hook.timer = setInterval(() => sharedTick(hook), 2500);
+    const hook = {
+        handle, name, mod, Y, doc: null, base: r.base, serverSv: r.sv, stale: false,
+        dirty: false, timer: null, syncTimer: null, syncing: false, syncChain: Promise.resolve(),
+    };
+    attachSharedDoc(hook, new Y.Doc());
     sharedHook = hook;
+    // Apply initial Yjs state once on open so CanvasX and shared.db match from the start.
+    if (r.update) applyRemoteUpdate(hook, r.update);
+    hook.timer = setInterval(() => sharedTick(hook), 2000);
 }
 
-// Nothing waiting to be saved, no pointer held, no text being typed: the canvas may be drawn again.
-function sharedIdle() {
-    if (pendingSave || savesWriting > 0 || pointerHeld || state.isPanning) return false;
-    const a = document.activeElement;
-    return !(a && (a.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)));
+// A stale hook starts afresh (t-1685034af7) once NoteX answers and nothing waits to be saved: the
+// latest canvas is in fabric.json, NoteX records it before it answers, and CanvasX takes the whole
+// document from NoteX into a new Y.Doc.
+async function restartSharedHook(hook) {
+    // Compared without the pointer and animation state, which changes without anything to save.
+    const persistent = (s) => JSON.stringify(s, (k, v) => (hook.mod.TRANSIENT_KEYS.has(k) ? undefined : v));
+    const settled = () => {
+        if (pendingSave || savesWriting > 0 || hook.handle !== lastSavedHandle || !lastSavedJson) return false;
+        try { return persistent(state) === persistent(JSON.parse(lastSavedJson)); } catch { return false; }
+    };
+    if (!settled()) { if (!pendingSave && savesWriting === 0) saveCurrentFabric(); return; }
+    const r = await notexCall('POST', `/api/link/shared/${encodeURIComponent(hook.name)}/sync`, {});
+    if (sharedHook !== hook || currentFabricHandle !== hook.handle) return;
+    if (!r.on) { stopSharedHook(hook); return; }
+    if (!settled() || !r.update) return; // changed meanwhile: saved to the file first, next tick
+    const cursor = captureNoteCursor(hook);
+    const old = hook.doc;
+    const doc = new hook.Y.Doc();
+    hook.Y.applyUpdate(doc, hook.mod.fromB64(r.update), 'remote');
+    attachSharedDoc(hook, doc);
+    try { old.destroy(); } catch {}
+    Object.assign(hook, { base: r.base, serverSv: r.sv, stale: false, dirty: false });
+    if (cursor) cursor.relStart = cursor.relEnd = null; // the old document's positions mean nothing in the new one
+    drawSharedDoc(hook, cursor);
 }
 
 async function sharedTick(hook) {
     if (sharedHook !== hook || currentFabricHandle !== hook.handle) {
-        clearInterval(hook.timer);
-        if (sharedHook === hook) sharedHook = null;
+        stopSharedHook(hook);
         return;
     }
-    if (hook.busy) return;
-    hook.busy = true;
+    if (hook.syncing || hook.restarting) return;
     try {
-        let r;
-        try { r = await notexCall('GET', `/api/link/shared/${encodeURIComponent(hook.name)}`); } catch { return; } // NoteX away for now
-        if (!r.on) { stopSharedHook(); return; }
-        if (r.base > hook.base) hook.redraw = true;
-        if (!hook.redraw || !sharedIdle()) return;
-        const camera = { ...state.camera };
-        await openFabric(hook.handle, hook.name); // starts a fresh hook at the new version
-        state.camera = camera;
-        render();
-    } finally {
-        hook.busy = false;
-    }
+        if (hook.stale) {
+            hook.restarting = true;
+            try { await restartSharedHook(hook); } finally { hook.restarting = false; }
+            return;
+        }
+        if (hook.dirty) { await syncSharedDoc(hook); return; }
+        const r = await notexCall('GET', `/api/link/shared/${encodeURIComponent(hook.name)}`);
+        if (!r.on) { stopSharedHook(hook); return; }
+        if (r.base > hook.base) await syncSharedDoc(hook);
+    } catch { /* NoteX away for now */ }
 }
+
+// Hidden (another tab, minimised, closing): the viewer's own settings go to NoteX too, so the
+// canvas reopens where it was left (t-703201188c).
+document.addEventListener('visibilitychange', () => {
+    const hook = activeSharedHook();
+    if (document.visibilityState === 'hidden' && hook) syncSharedDoc(hook, { withLocal: true }).catch(() => {});
+});
 
 async function isAgentCanvas(dirHandle) {
     try { await dirHandle.getFileHandle('agent.json'); return true; } catch { return false; }
@@ -10540,6 +10845,7 @@ filesLayer.addEventListener('click', function(e) {
             lines[lineIndex] = cbMatch[1] + (isChecked ? '- [x] ' : '- [ ] ') + cbMatch[3] + suffix;
             const newText = lines.join('\n');
             note.textContent = newText;
+            sharedDirectWords('areas', note.id, 'textContent', newText);
             
             const container = document.getElementById('note-' + note.id);
             if (container) {
@@ -10859,14 +11165,18 @@ function syncNotesDOM() {
                     const newPos = startPos + (newLineText.length - lineText.length);
                     editor.selectionStart = editor.selectionEnd = newPos;
                     
-                    note.textContent = editor.value;
+                    const cur = state.areas.find(a => String(a.id) === String(note.id));
+                    if (cur) cur.textContent = editor.value;
+                    sharedDirectWords('areas', note.id, 'textContent', editor.value);
                     saveCurrentFabric();
                     updateDisplay();
                 }
             });
             
             editor.addEventListener('input', () => {
-                note.textContent = editor.value;
+                const cur = state.areas.find(a => String(a.id) === String(note.id));
+                if (cur) cur.textContent = editor.value;
+                sharedDirectWords('areas', note.id, 'textContent', editor.value);
                 updateDisplay();
             });
             
@@ -10891,7 +11201,7 @@ function syncNotesDOM() {
             updateDisplay();
         } else {
             const editor = container.querySelector('.note-editor');
-            if (editor && editor.value !== note.textContent) {
+            if (editor && editor !== document.activeElement && editor.value !== (note.textContent || "")) {
                 editor.value = note.textContent || "";
                 if (container.updateDisplay) container.updateDisplay();
             }

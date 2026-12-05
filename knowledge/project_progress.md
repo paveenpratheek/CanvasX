@@ -936,3 +936,11 @@ If you are a new agent picking up this project (e.g., after conversation truncat
 - **Files Modified**: `script.js`, `index.html`, `sw.js`
 - **Status**: DONE
 
+
+
+### 2026-12-05 — Direct Yjs Operations and Bridge Retirement (Step 6)
+- **What**: Replaced CanvasX's Step 5 whole-canvas `/push` hook and `openFabric()` reload with direct Yjs CRDT operations in the browser (`shared.js` + `vendor/yjs.mjs`) and binary Yjs sync (`/api/link/shared/<canvas>/sync`).
+- **Why**: Step 6 of `Plan: editing canvases together` — character-level concurrent note/text typing (preserving active note cursors with `Y.RelativePosition`), direct moves/renames/deletes, and retiring the full-state `/push` bridge.
+- **Files Modified**: `shared.js`, `vendor/yjs.mjs`, `vendor/lib0/*`, `script.js` (`v=1074 -> v=1075`), `index.html`, `README.md`.
+- **Fixes (same day)**: a sync that fails and saves `fabric.json` sets the Y.Doc aside and starts afresh from NoteX once it answers, instead of sending the same edit twice (t-1685034af7); others' changes are written into the existing item objects by id, so a rename left open still lands (t-838c94f45c); camera/mode/tools reach NoteX only with other changes, on leaving or when hidden (t-703201188c); Yjs and lib0 licences in `vendor/` and `NOTICE`. `script.js` v=1076.
+- **Status**: DONE

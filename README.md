@@ -101,7 +101,12 @@ The on-disk format (`fabric.json`, `.fabric_lock`) is unchanged, so NoteX and ex
 
 Because it is plain JSON in plain folders, other programs can read it. **NoteX** reads it to build AI-searchable documents, and writes agents' scripts into it only when the lock has gone stale.
 
-A canvas with a **shared document** in NoteX works with CanvasX live (t-2ca8b14fcf): CanvasX asks NoteX, through the `.notex/link.json` link, for the version it opened; each save goes to NoteX with that version instead of to `fabric.json`, and NoteX merges it against that version and writes the file, so nothing an agent wrote meanwhile is taken back. Every few seconds CanvasX asks whether the canvas moved on, and draws it again, the view kept, once nothing waits to be saved and no pointer or text field is busy. Agents' writes then reach the open canvas within seconds. Without NoteX, CanvasX saves `fabric.json` itself as before.
+A canvas with a **shared document** in NoteX works with CanvasX live (t-2ca8b14fcf):
+- [CHANGED on 2026-12-05]: whole-canvas `/push` snapshots and full reloads → CanvasX loads Yjs directly (`shared.js` + `vendor/yjs.mjs`), applies direct CRDT operations (character-level `Y.Text` typing, moves, renames, deletes), swaps only binary Yjs updates through `/api/link/shared/<canvas>/sync`, and merges remote updates live in memory while keeping active note cursors and drags. Without NoteX, CanvasX saves `fabric.json` itself as before.
+- Others' changes are written into the items CanvasX already holds, matched by id, so a rename or an editor left open while another copy changes the canvas still lands (t-838c94f45c).
+- If NoteX cannot be reached, the save goes to `fabric.json` and CanvasX sets its own copy of the document aside; once NoteX answers again, NoteX records that file and CanvasX starts a fresh copy from NoteX's, so nothing is sent twice (t-1685034af7).
+- Your camera, mode and tool settings go to NoteX with your other changes, when you leave the canvas or when the page is hidden, never on a pan or zoom alone (t-703201188c).
+- Yjs 13.6.33 and lib0 are vendored under the MIT License; see `NOTICE` and the licence files in `vendor/`.
 
 ---
 
